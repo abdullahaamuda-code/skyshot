@@ -9,12 +9,12 @@
 - Shaky connections cost less time. A stalled one is retried after 2.5 seconds instead of failing after 8.
 - On NVIDIA, SkyShot suggests the model that did best in our tests, and that model starts answering sooner.
 - SkyShot remembers what it read on one page while it works on another, so it can copy details from a document into a form.
-- Date fields in the browser are filled in properly, whichever order your country uses.
+- Date fields in the browser are filled in box by box, in the order your browser shows them. This works when the browser is in English.
 - Long lines of text are read in full instead of being cut short.
 
 ### Good to know
 - To get this version, download it once by hand. After that, the Update button does it.
-- Voice was tested with recorded speech over fan and typing noise. Music, and a real microphone in a busy room, still need more testing.
+- Voice was tested with computer-made speech over fan and typing noise. Music, and a real microphone in a busy room, still need more testing.
 
 ## [1.1.3] - 2026-12-26
 
