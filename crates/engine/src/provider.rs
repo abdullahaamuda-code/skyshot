@@ -55,6 +55,9 @@ pub const PRESETS: &[Preset] = &[
     p("custom", "Custom endpoint", Wire::OpenAi, "", "", "", ""),
 ];
 
+/// Models that did best in SkyShot's own test, `examples/models.rs`: quick, and right.
+pub const TESTED: &[(&str, &str)] = &[("nvidia", "thinkingmachines/inkling-2-mini")];
+
 pub fn preset(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
@@ -122,6 +125,13 @@ pub fn is_local(url: &str) -> bool {
     }
 }
 
+const CONNECT: Duration = Duration::from_millis(2500);
+
+/// True when nothing was sent yet, so asking again can't do anything twice.
+fn never_left(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect())
+}
+
 pub fn http(url: &str) -> &'static reqwest::Client {
     static NEAR: OnceLock<reqwest::Client> = OnceLock::new();
     static FAR: OnceLock<reqwest::Client> = OnceLock::new();
@@ -129,7 +139,15 @@ pub fn http(url: &str) -> &'static reqwest::Client {
     (if near { &NEAR } else { &FAR }).get_or_init(|| {
         let b = reqwest::Client::builder();
         if near { b.no_proxy() } else { b }
-            .connect_timeout(Duration::from_secs(8))
+            // Opening a connection takes a fraction of a second or, when a packet is lost on
+            // the way, for ever. Starting over is quicker than waiting.
+            .connect_timeout(CONNECT)
+            // Mobile and home networks drop quiet connections without a word. Asking now and then
+            // keeps ours open, and shows at once when it's gone.
+            .tcp_keepalive(Duration::from_secs(15))
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(3))
+            .http2_keep_alive_while_idle(true)
             .read_timeout(Duration::from_secs(90))
             .pool_idle_timeout(Duration::from_secs(300))
             .tcp_nodelay(true)
@@ -161,8 +179,10 @@ fn quirks() -> &'static Mutex<HashMap<String, Quirks>> {
 }
 
 /// Reasoning settings to try, best first. Past the end of the list, none is sent.
-fn effort_options(wire: Wire, e: Effort) -> Vec<Value> {
+fn effort_options(wire: Wire, model: &str, e: Effort) -> Vec<Value> {
     match wire {
+        // Told not to think, Inkling thinks for longer than when told to think a little.
+        Wire::OpenAi if e == Effort::Instant && model.contains("inkling") => vec![json!("low"), json!("minimal")],
         Wire::OpenAi => match e {
             Effort::Instant => vec![json!("none"), json!("minimal"), json!("low")],
             Effort::Balanced => vec![json!("low")],
@@ -301,7 +321,7 @@ pub fn sees(m: &Model) -> bool {
 
 /// Streams the reply's text into `tx`. Dropping the receiver cancels the request.
 pub async fn stream(m: &Model, system: &str, msgs: &[Msg], effort: Effort, tx: Sender<String>) -> Result<()> {
-    let options = effort_options(m.wire, effort);
+    let options = effort_options(m.wire, &m.name, effort);
     let qkey = format!("{}|{}|{:?}", m.provider, m.name, effort);
     let mut q = quirks().lock().get(&qkey).copied().unwrap_or_default();
     let url = match m.wire {
@@ -311,6 +331,7 @@ pub async fn stream(m: &Model, system: &str, msgs: &[Msg], effort: Effort, tx: S
     };
 
     let mut transient = 0;
+    let mut stalls = 0;
     let mut blind = false;
     'attempt: loop {
         let resp = loop {
@@ -319,6 +340,10 @@ pub async fn stream(m: &Model, system: &str, msgs: &[Msg], effort: Effort, tx: S
                 Ok(r) => r,
                 Err(e) if e.is_connect() && is_local(&m.base) => {
                     bail!("Nothing is answering at {}. Is the local model server running?", m.base)
+                }
+                Err(e) if e.is_connect() && e.is_timeout() && stalls < 3 => {
+                    stalls += 1;
+                    continue;
                 }
                 Err(e) if !e.is_timeout() && transient < 2 => {
                     transient += 1;
@@ -513,8 +538,18 @@ pub async fn check_key(m: &Model) -> Result<()> {
 
 /// Speech to text. `m.name` is the transcription model.
 pub async fn transcribe(m: &Model, wav: Vec<u8>) -> Result<String> {
+    for _ in 0..2 {
+        match transcribe_once(m, wav.clone()).await {
+            Err(e) if never_left(&e) => continue,
+            r => return r,
+        }
+    }
+    transcribe_once(m, wav).await
+}
+
+async fn transcribe_once(m: &Model, wav: Vec<u8>) -> Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    const ASK: &str = "Transcribe this speech exactly, in the language spoken. Reply with only the words. If there is no speech, reply with nothing.";
+    const ASK: &str = "Transcribe this speech exactly, in the language spoken. Reply with only the words. The speaker may start with the name SkyShot. If there is no speech, only noise or music, reply with nothing.";
     let resp = match m.wire {
         // NVIDIA has no transcription address. One of its chat models listens instead.
         Wire::OpenAi if m.provider == "nvidia" => auth(http(&m.base).post(format!("{}/chat/completions", m.base)), m).json(&json!({

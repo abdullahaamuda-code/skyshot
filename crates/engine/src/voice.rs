@@ -1,14 +1,19 @@
-//! Hands-free listening. Speech is detected on this machine; audio leaves it only
-//! once someone has actually spoken, and only to the chosen speech service.
+//! Hands-free listening. A small neural network on this machine tells voices from fans, typing
+//! and music. Audio leaves it only once someone has actually spoken, and only to the chosen
+//! speech service. What comes back counts only if it was meant for SkyShot: see `addressed`.
 
 use std::sync::mpsc::{channel, Sender};
 
 use anyhow::{anyhow, bail, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use nnnoiseless::DenoiseState;
 
 const RATE: usize = 16_000;
 /// 20 ms.
 const FRAME: usize = RATE / 50;
+/// The voice detector works on 10 ms at a time, at 48 kHz.
+const FINE: usize = 48_000;
+const STEP: usize = DenoiseState::FRAME_SIZE;
 
 #[derive(Debug, PartialEq)]
 pub enum Heard {
@@ -68,7 +73,21 @@ fn open_mic(on: impl FnMut(Heard) + Send + 'static) -> Result<cpal::Stream> {
     Ok(stream)
 }
 
-/// Mixes to mono, resamples to 16 kHz by averaging, and feeds whole frames to the detector.
+/// Runs a mono recording through the same ear as the microphone.
+pub fn listen_to(samples: &[f32], rate: usize) -> Vec<Heard> {
+    let got = std::cell::RefCell::new(Vec::new());
+    let mut ear = Ear::new(rate, 1, |h| {
+        if !matches!(h, Heard::Level(_)) {
+            got.borrow_mut().push(h)
+        }
+    });
+    // A second of silence at the end closes the last sentence.
+    ear.push(samples.iter().copied().chain(std::iter::repeat_n(0.0, rate)));
+    drop(ear);
+    got.into_inner()
+}
+
+/// Mixes to mono, resamples to 48 kHz for the voice detector, and hands on 16 kHz.
 struct Ear<F> {
     rate: usize,
     ch: usize,
@@ -76,14 +95,32 @@ struct Ear<F> {
     n: u32,
     phase: usize,
     chan: usize,
+    last: f32,
+    step: Vec<f32>,
     frame: Vec<f32>,
+    voice: f32,
+    net: Box<DenoiseState<'static>>,
     vad: Vad,
     on: F,
 }
 
 impl<F: FnMut(Heard)> Ear<F> {
     fn new(rate: usize, ch: usize, on: F) -> Self {
-        Self { rate, ch: ch.max(1), acc: 0.0, n: 0, phase: 0, chan: 0, frame: Vec::with_capacity(FRAME), vad: Vad::default(), on }
+        Self {
+            rate,
+            ch: ch.max(1),
+            acc: 0.0,
+            n: 0,
+            phase: 0,
+            chan: 0,
+            last: 0.0,
+            step: Vec::with_capacity(STEP),
+            frame: Vec::with_capacity(FRAME),
+            voice: 0.0,
+            net: DenoiseState::new(),
+            vad: Vad::default(),
+            on,
+        }
     }
 
     fn push(&mut self, samples: impl Iterator<Item = f32>) {
@@ -95,30 +132,53 @@ impl<F: FnMut(Heard)> Ear<F> {
                 continue;
             }
             self.chan = 0;
-            self.phase += RATE;
-            while self.phase >= self.rate {
-                self.phase -= self.rate;
-                self.frame.push(if self.n > 0 { self.acc / self.n as f32 } else { *self.frame.last().unwrap_or(&0.0) });
-                self.acc = 0.0;
-                self.n = 0;
-                if self.frame.len() == FRAME {
-                    for h in self.vad.frame(&self.frame) {
-                        (self.on)(h);
-                    }
-                    self.frame.clear();
+            self.phase += FINE;
+            if self.phase < self.rate {
+                continue;
+            }
+            // One sample out for a fast microphone, several on a line between the two for a slow one.
+            let (from, to) = (self.last, self.acc / self.n as f32);
+            let out = self.phase / self.rate;
+            self.phase %= self.rate;
+            for i in 1..=out {
+                self.step.push(from + (to - from) * i as f32 / out as f32);
+                if self.step.len() == STEP {
+                    self.listen();
                 }
             }
+            self.last = to;
+            self.acc = 0.0;
+            self.n = 0;
+        }
+    }
+
+    fn listen(&mut self) {
+        let mut clean = [0.0; STEP];
+        let loud: Vec<f32> = self.step.iter().map(|s| s * 32767.0).collect();
+        self.voice = self.voice.max(self.net.process_frame(&mut clean, &loud));
+        self.frame.extend(self.step.chunks(FINE / RATE).map(|c| c.iter().sum::<f32>() / c.len() as f32));
+        self.step.clear();
+        if self.frame.len() == FRAME {
+            for h in self.vad.frame(&self.frame, self.voice) {
+                (self.on)(h);
+            }
+            self.frame.clear();
+            self.voice = 0.0;
         }
     }
 }
 
-const ONSET_FRAMES: u32 = 4; // 80 ms of sound before we call it speech
+const ONSET_FRAMES: u32 = 5; // 100 ms of voice before we call it speech
 const END_FRAMES: u32 = 32; // 640 ms of quiet ends the sentence
 const MIN_VOICED: u32 = 11; // under 220 ms is a cough
-const PREROLL: usize = 18 * FRAME; // keep 360 ms from before the onset
+const PREROLL: usize = 22 * FRAME; // keep 440 ms from before the onset
 const MAX_LEN: usize = 30 * RATE;
+/// How sure the detector must be that it hears a voice, to start and to go on.
+const SURE: f32 = 0.85;
+const LIKELY: f32 = 0.5;
 
-/// Energy-based voice activity detection that adapts to the room.
+/// Decides where a sentence starts and ends. It takes a voice, and one that stands out from
+/// the room: someone at this computer is louder than a television next door.
 struct Vad {
     floor: f32,
     loud: u32,
@@ -131,21 +191,22 @@ struct Vad {
 
 impl Default for Vad {
     fn default() -> Self {
-        Self { floor: 0.004, loud: 0, quiet: 0, voiced: 0, talking: false, buf: Vec::new(), tick: 0 }
+        Self { floor: 0.003, loud: 0, quiet: 0, voiced: 0, talking: false, buf: Vec::new(), tick: 0 }
     }
 }
 
 impl Vad {
-    fn frame(&mut self, f: &[f32]) -> Vec<Heard> {
+    fn frame(&mut self, f: &[f32], voice: f32) -> Vec<Heard> {
         let mut out = Vec::new();
         let rms = (f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).sqrt();
         self.tick += 1;
         if self.tick % 3 == 0 {
-            out.push(Heard::Level((rms * 9.0).min(1.0)));
+            // The bars move for a voice, not for a fan.
+            out.push(Heard::Level(if voice > LIKELY { (rms * 9.0).min(1.0) } else { 0.0 }));
         }
-        let threshold = (self.floor * 3.2).max(0.010);
+        let threshold = (self.floor * 2.5).max(0.006);
         // Once talking, a lower bar keeps soft word endings.
-        let loud = rms > if self.talking { threshold * 0.6 } else { threshold };
+        let loud = if self.talking { voice > LIKELY && rms > threshold * 0.5 } else { voice > SURE && rms > threshold };
         self.buf.extend_from_slice(f);
 
         if !self.talking {
@@ -201,6 +262,51 @@ fn wav(samples: &[f32]) -> Vec<u8> {
     v
 }
 
+/// What was said to SkyShot, if anything was: the part after its name, where a sentence starts
+/// with it. "SkyShot, open my email" and "Hey Sky shot. Open my email" are both meant for it.
+/// "We tried SkyShot yesterday" isn't. Empty when only the name was said.
+pub fn addressed(text: &str) -> Option<String> {
+    const LEAD: &[&str] = &["hey", "hi", "hello", "ok", "okay", "so", "um", "uh", "yeah", "yes", "please", "and", "now"];
+    let words: Vec<(usize, &str)> = text.split_whitespace().map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w)).collect();
+    let plain = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let mut opens = true;
+    let mut i = 0;
+    while i < words.len() {
+        if opens {
+            // Speech models write the name as one word or two, and not always the same ones.
+            for n in [1, 2] {
+                let Some(last) = words.get(i + n - 1) else { break };
+                let name: String = words[i..i + n].iter().map(|w| plain(w.1)).collect();
+                if sounds_like_name(&name) {
+                    let rest = &text[last.0 + last.1.len()..];
+                    return Some(rest.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string());
+                }
+            }
+        }
+        let w = words[i].1;
+        opens = w.ends_with(['.', '!', '?', ';']) || opens && LEAD.contains(&plain(w).as_str());
+        i += 1;
+    }
+    None
+}
+
+fn sounds_like_name(w: &str) -> bool {
+    const NAME: &[u8] = b"skyshot";
+    if !w.starts_with("sk") || !(6..=9).contains(&w.len()) {
+        return false;
+    }
+    // How many letters differ.
+    let mut row: Vec<usize> = (0..=NAME.len()).collect();
+    for (i, a) in w.bytes().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, b) in NAME.iter().enumerate() {
+            let cost = (diagonal + usize::from(a != *b)).min(row[j] + 1).min(row[j + 1] + 1);
+            diagonal = std::mem::replace(&mut row[j + 1], cost);
+        }
+    }
+    row[NAME.len()] <= 2
+}
+
 /// Things speech models "hear" in silence.
 pub fn is_noise(text: &str) -> bool {
     let t = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
@@ -211,44 +317,62 @@ pub fn is_noise(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn tone(ms: usize, amp: f32, rate: usize, ch: usize) -> Vec<f32> {
-        (0..ms * rate / 1000)
-            .flat_map(|i| std::iter::repeat_n((i as f32 * 220.0 * 6.283 / rate as f32).sin() * amp, ch))
-            .collect()
-    }
-
-    fn run(rate: usize, ch: usize, parts: &[(usize, f32)]) -> Vec<Heard> {
-        let got = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let g = got.clone();
-        let mut ear = Ear::new(rate, ch, move |h| {
-            if !matches!(h, Heard::Level(_)) {
-                g.lock().push(h)
+    /// Runs the sentence logic on (ms, loudness, how sure the detector is).
+    fn run(parts: &[(usize, f32, f32)]) -> Vec<Heard> {
+        let mut vad = Vad::default();
+        let mut got = Vec::new();
+        for (ms, amp, voice) in parts {
+            for _ in 0..ms / 20 {
+                got.extend(vad.frame(&[*amp; FRAME], *voice));
             }
-        });
-        for (ms, amp) in parts {
-            ear.push(tone(*ms, *amp, rate, ch).into_iter());
         }
-        drop(ear);
-        std::sync::Arc::try_unwrap(got).unwrap().into_inner()
+        got.retain(|h| !matches!(h, Heard::Level(_)));
+        got
     }
 
     #[test]
-    fn hears_a_sentence_at_any_mic_format() {
-        for (rate, ch) in [(48_000, 2), (44_100, 1), (16_000, 1), (8_000, 1)] {
-            let h = run(rate, ch, &[(1000, 0.002), (900, 0.2), (1000, 0.002)]);
-            assert_eq!(h.len(), 2, "{rate} Hz");
-            assert_eq!(h[0], Heard::Start);
-            let Heard::Speech(w) = &h[1] else { panic!("expected speech") };
-            let ms = (w.len() - 44) / 32;
-            assert!((1700..2100).contains(&ms), "{rate} Hz gave {ms} ms");
-        }
+    fn hears_a_sentence_and_not_the_room() {
+        let h = run(&[(1000, 0.002, 0.1), (900, 0.2, 0.98), (1000, 0.002, 0.1)]);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0], Heard::Start);
+        assert!(matches!(h[1], Heard::Speech(_)));
+        assert_eq!(run(&[(1000, 0.002, 0.1), (3000, 0.3, 0.3), (1000, 0.002, 0.1)]), vec![], "a loud fan or a door isn't speech");
+        assert_eq!(run(&[(1000, 0.002, 0.1), (3000, 0.004, 0.95)]), vec![], "nor is a voice from far away");
     }
 
     #[test]
-    fn a_click_is_noise_and_a_pause_is_not_the_end() {
-        assert_eq!(run(48_000, 1, &[(500, 0.002), (110, 0.3), (1000, 0.002)]), vec![Heard::Start, Heard::Noise]);
-        let h = run(48_000, 1, &[(500, 0.002), (400, 0.2), (300, 0.002), (400, 0.2), (1000, 0.002)]);
+    fn a_cough_is_noise_and_a_pause_is_not_the_end() {
+        assert_eq!(run(&[(500, 0.002, 0.1), (120, 0.3, 0.95), (1000, 0.002, 0.1)]), vec![Heard::Start, Heard::Noise]);
+        let h = run(&[(500, 0.002, 0.1), (400, 0.2, 0.95), (300, 0.002, 0.1), (400, 0.2, 0.95), (1000, 0.002, 0.1)]);
         assert_eq!(h.len(), 2, "a 300 ms pause must not split the sentence");
+    }
+
+    #[test]
+    fn takes_any_microphone() {
+        for (rate, ch) in [(48_000, 2), (44_100, 1), (96_000, 1), (16_000, 1), (8_000, 1)] {
+            let mut ear = Ear::new(rate, ch, |_| {});
+            ear.push((0..rate * ch).map(|_| 0.25));
+            let kept = ear.vad.buf.len() + ear.frame.len();
+            assert!(kept >= PREROLL - FRAME && ear.vad.tick >= 49, "{rate} Hz gave {} frames", ear.vad.tick);
+            assert!(ear.vad.buf.iter().rev().take(100).all(|s| (s - 0.25).abs() < 0.001), "{rate} Hz changed the sound");
+        }
+    }
+
+    #[test]
+    fn listens_only_when_spoken_to() {
+        let yes = |t: &str, rest: &str| assert_eq!(addressed(t).as_deref(), Some(rest), "{t}");
+        yes("SkyShot, open Notepad.", "open Notepad.");
+        yes("Hey, Sky Shot. Play some jazz", "Play some jazz");
+        yes("okay skyshot stop", "stop");
+        yes("Sky shop, close this tab", "close this tab");
+        yes("He never called back. Sky shot, open my email", "open my email");
+        yes("SkyShot", "");
+        for t in [
+            "open notepad", "Yes.", "Stop it, that tickles", "we tried SkyShot yesterday", "take a screenshot", "The sky is short on clouds",
+            "Skype me later", "sky sports is on", "", "Skating is fun", "a snapshot of it",
+        ] {
+            assert_eq!(addressed(t), None, "{t}");
+        }
     }
 
     #[test]

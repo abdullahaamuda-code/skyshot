@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, Config, Outcome, RunState, Snapshot, VoicePhase } from "./api";
+import { api, Fresh, Config, Outcome, RunState, Snapshot, VoicePhase } from "./api";
 import { Icon } from "./icons";
 import { Logo, Mood } from "./Logo";
 import { Choice, Settings } from "./Settings";
@@ -46,6 +46,7 @@ export default function App() {
   const mark = useRef<HTMLDivElement>(null);
   const speak = useRef(false);
 
+  const fresh = useFresh();
   const refresh = useCallback(async () => setSnap(await api.snapshot()), []);
   const save = useCallback(async (c: Config) => {
     setSnap((s) => s && { ...s, config: c });
@@ -209,7 +210,7 @@ export default function App() {
     if (voice === "hearing" || voice === "transcribing") return "listen";
     if (running) return state === "thinking" ? "think" : state === "acting" ? "act" : "wait";
     if (ended) return task.status === "failed" ? "bad" : task.status === "question" ? "wait" : "good";
-    return voice === "listening" ? "listen" : "rest";
+    return voice === "listening" || voice === "waiting" ? "listen" : "rest";
   }, [voice, running, state, ended, task]);
 
   const waiting = voice === "listening" && !running;
@@ -219,7 +220,8 @@ export default function App() {
       : running ? (state === "yielded" ? "You have the mouse. I'll wait." : "")
       : waiting && heard === "" ? "I didn't catch that. Try again."
       : ended ? task.message
-      : waiting && !tasks.length ? "Say what you need. I start when you pause." : "");
+      : waiting && !tasks.length ? "Say what you need. I start when you pause."
+      : voice === "waiting" && !running && !tasks.length ? "Say “SkyShot”, then what you need." : "");
   const { face, size, low } = useMorph(mode, reply, !!snap);
 
   if (!snap) return null;
@@ -252,6 +254,7 @@ export default function App() {
   else if (running) label = STATE[state];
   else if (ended) label = OUTCOME[task.status as Outcome];
   else if (voice === "listening") label = "Listening";
+  else if (voice === "waiting") label = "Say “SkyShot”";
   else if (!connected) label = "Connect";
   const detail = running ? task.steps[task.steps.length - 1]?.label || task.plan || task.goal
     : ended ? [`${task.steps.length} action${task.steps.length === 1 ? "" : "s"}`, secs(task.ms), task.instant && "no model needed"].filter(Boolean).join(" · ")
@@ -275,7 +278,7 @@ export default function App() {
           <Choice value={panel!} set={setPanel} options={[["session", "Session"], ["settings", "Settings"]]} />
           <button className="icon" title="Close" onClick={() => fold(true)}><Icon name="close" /></button>
         </header>
-        {panel === "settings" ? <Settings snap={snap} save={save} refresh={refresh} toVoice={toVoice} />
+        {panel === "settings" ? <Settings snap={snap} save={save} refresh={refresh} toVoice={toVoice} fresh={fresh} />
           : <div className="feed"><History tasks={tasks} clear={() => { setTasks([]); api.forget(); }} /></div>}
       </div>
     );
@@ -296,6 +299,11 @@ export default function App() {
           {connected ? <ModelPicker snap={snap} save={save} open={picker} setOpen={setPicker} onPicked={() => prompt.current?.focus()} />
             : <button type="button" className="chip" onClick={() => show("settings")}>Connect a model</button>}
           <span className="gap" data-tauri-drag-region />
+          {fresh.version && !running && (
+            <button type="button" className="chip fresh" title={fresh.error || `SkyShot ${fresh.version} is out. It installs and opens by itself`} disabled={fresh.percent !== null} onClick={fresh.install}>
+              {fresh.percent !== null ? `Updating ${fresh.percent}%` : fresh.error ? "Try again" : "Update"}
+            </button>
+          )}
           <button type="button" className="icon" title="Session and settings" onClick={() => show(connected ? "session" : "settings")}><Icon name="gear" /></button>
           {mic()}
           <button className="icon solid" title="Send" type="submit" disabled={!draft.trim()}><Icon name="send" /></button>
@@ -338,6 +346,36 @@ export default function App() {
       </div>
     </main>
   );
+}
+
+/** Looks for a newer SkyShot at the start and every few hours, and installs it when asked. */
+function useFresh(): Fresh {
+  const [version, setVersion] = useState("");
+  const [percent, setPercent] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const check = useCallback(async () => {
+    setError("");
+    setVersion((await api.updateCheck()) ?? "");
+  }, []);
+  const install = useCallback(async () => {
+    setError("");
+    setPercent(0);
+    try {
+      await api.updateInstall();
+    } catch (e) {
+      setError(String(e));
+    }
+    setPercent(null);
+  }, []);
+  useEffect(() => {
+    // Being offline is no news, so only a check the user asks for reports trouble.
+    const quiet = () => { check().catch(() => {}); };
+    quiet();
+    const t = setInterval(quiet, 4 * 3600e3);
+    const off = api.onUpdate(setPercent);
+    return () => { clearInterval(t); off.then((f) => f()); };
+  }, [check]);
+  return { version, percent, error, check, install };
 }
 
 /**
@@ -443,7 +481,8 @@ function ModelPicker({ snap, save, open, setOpen, onPicked }: { onPicked: () => 
   }, [open]);
 
   const words = q.toLowerCase().split(/\s+/);
-  const shown = (list ?? []).filter((m) => words.every((w) => m.toLowerCase().includes(w)));
+  const best = snap.tested[provider];
+  const shown = (list ?? []).filter((m) => words.every((w) => m.toLowerCase().includes(w))).sort((a, b) => +(b === best) - +(a === best));
   const pick = (m: string) => {
     save({ ...config, provider, models: { ...config.models, [provider]: m } });
     setOpen(false);
@@ -478,6 +517,7 @@ function ModelPicker({ snap, save, open, setOpen, onPicked }: { onPicked: () => 
             {shown.map((m) => (
               <button type="button" key={m} className={provider === config.provider && m === config.models[provider] ? "on" : ""} onClick={() => pick(m)}>
                 {m}
+                {m === best && <span className="tag ok">Suggested</span>}
                 {provider === config.provider && m === config.models[provider] && <Icon name="check" size={15} />}
               </button>
             ))}

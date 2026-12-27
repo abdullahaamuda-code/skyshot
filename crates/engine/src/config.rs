@@ -22,6 +22,8 @@ pub struct Config {
     /// Ask before risky actions such as sending, deleting or paying.
     pub ask_first: bool,
     pub voice_replies: bool,
+    /// Act only on what is said to SkyShot by name, so other voices in the room do nothing.
+    pub by_name: bool,
     /// Empty = pick automatically from the keys on file.
     pub stt_provider: String,
     pub stt_model: String,
@@ -39,6 +41,7 @@ impl Default for Config {
             vision: true,
             ask_first: true,
             voice_replies: false,
+            by_name: true,
             stt_provider: String::new(),
             stt_model: String::new(),
             theme: "light".into(),

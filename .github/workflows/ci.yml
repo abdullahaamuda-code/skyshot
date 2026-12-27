@@ -57,6 +57,8 @@ jobs:
         working-directory: apps/desktop
       - run: cargo check -p skyshot --locked
         if: ${{ !cancelled() }}
+      - run: cargo test -p skyshot-installer --locked
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
 
   # Builds the real installers and opens the app, to see that it starts.
   package:

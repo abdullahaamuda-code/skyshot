@@ -11,6 +11,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 const HOTKEY: &str = "ctrl+shift+space";
 /// The window is always this wide, so it never has to move sideways. Only what shows takes clicks.
@@ -37,9 +38,12 @@ struct Shown {
 struct Snapshot {
     config: Config,
     presets: &'static [Preset],
+    /// The model to suggest, for providers whose models have been tested.
+    tested: BTreeMap<&'static str, &'static str>,
     connected: BTreeMap<&'static str, bool>,
     hotkey: &'static str,
     key_store: &'static str,
+    version: String,
     running: bool,
     voice: bool,
     /// The service that turns speech into text. Empty when none is set up.
@@ -131,13 +135,15 @@ fn on_event(app: &AppHandle, e: Event) {
 }
 
 #[tauri::command]
-fn snapshot(engine: State<Engine>) -> Snapshot {
+fn snapshot(app: AppHandle, engine: State<Engine>) -> Snapshot {
     let c = engine.config();
     Snapshot {
         presets: PRESETS,
+        tested: provider::TESTED.iter().copied().collect(),
         connected: PRESETS.iter().map(|p| (p.id, p.local || !config::key(p.id).is_empty())).collect(),
         hotkey: "Ctrl Shift Space",
         key_store: sys::KEY_STORE,
+        version: app.package_info().version.to_string(),
         running: engine.running(),
         voice: engine.voice_on(),
         voice_by: c.speech().ok().and_then(|l| l.into_iter().next()).map(|m| m.provider).unwrap_or_default(),
@@ -252,6 +258,57 @@ fn key_page(app: AppHandle, provider: String) -> Res<()> {
     app.opener().open_url(p.key_url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// The newer version found, kept until the user asks for it.
+#[derive(Default)]
+struct Found(tokio::sync::Mutex<Option<Update>>);
+
+/// Looks for a newer SkyShot. Gives back its version, or nothing when this is the newest.
+#[tauri::command]
+async fn update_check(app: AppHandle, found: State<'_, Found>) -> Res<Option<String>> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let news = updater.check().await.map_err(|_| "Couldn't look for updates. Check your connection.".to_string())?;
+    let version = news.as_ref().map(|u| u.version.clone());
+    *found.0.lock().await = news;
+    Ok(version)
+}
+
+/// Downloads the newer version, checks its signature, installs it and starts it.
+#[tauri::command]
+async fn update_install(app: AppHandle, engine: State<'_, Engine>, found: State<'_, Found>) -> Res<()> {
+    // A package manager put it there, so a package manager should replace it.
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+        return app.opener().open_url("https://github.com/harshsinghsv/skyshot/releases/latest", None::<&str>).map_err(|e| e.to_string());
+    }
+    let update = found.0.lock().await;
+    let update = update.as_ref().ok_or("There is no update to install.")?;
+    let (mut have, mut shown) = (0u64, 101);
+    let page = app.clone();
+    let file = update
+        .download(
+            move |n, total| {
+                have += n as u64;
+                let percent = total.filter(|t| *t > 0).map_or(0, |t| (have * 100 / t).min(100));
+                if percent != shown {
+                    shown = percent;
+                    let _ = page.emit("update", percent);
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| match e {
+            tauri_plugin_updater::Error::Minisign(_) | tauri_plugin_updater::Error::SignatureUtf8(_) => "That download isn't a genuine SkyShot, so it wasn't installed.".to_string(),
+            _ => "The download didn't finish. Try again.".to_string(),
+        })?;
+    // The download can take a while, and a task may have started in the meantime.
+    if engine.running() {
+        return Err("SkyShot is working. Update when it's done.".into());
+    }
+    // On Windows this closes SkyShot, and the setup opens the new one.
+    update.install(file).map_err(|e| format!("Couldn't install the update: {e}"))?;
+    app.restart();
+}
+
 fn main() {
     win::dpi_aware();
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -263,6 +320,8 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_home(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Found::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, e| {
@@ -282,7 +341,8 @@ fn main() {
         )
         .manage(Mutex::new(Shown { size: (160.0, 112.0), spot: None }))
         .invoke_handler(tauri::generate_handler![
-            snapshot, save_config, connect, disconnect, submit, stop, pause, approve, voice, forget, steering, fit, hide, key_page
+            snapshot, save_config, connect, disconnect, submit, stop, pause, approve, voice, forget, steering, fit, hide, key_page, update_check,
+            update_install
         ])
         .setup(|app| {
             let h = app.handle().clone();

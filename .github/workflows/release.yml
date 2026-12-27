@@ -88,13 +88,31 @@ jobs:
           cache-dependency-path: apps/desktop/package-lock.json
       - run: npm ci
         working-directory: apps/desktop
+      # The key signs updates, so the app can tell a real one from a fake.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          releaseId: ${{ needs.draft.outputs.id }}
-          args: ${{ matrix.args }}
+          releaseId: ${{ runner.os != 'Windows' && needs.draft.outputs.id || '' }}
+          includeUpdaterJson: false
+          args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json
+      # On Windows people get SkyShot's own installer, with the setup from above inside.
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          name="SkyShot_${TAG#v}_x64-setup.exe"
+          export SKYSHOT_SETUP="$(cygpath -m "$PWD/target/release/bundle/nsis/$name")"
+          cargo build --release --locked -p skyshot-installer
+          mkdir out && cp target/release/skyshot-installer.exe "out/$name"
+          (cd apps/desktop && npx tauri signer sign "../../out/$name")
+          gh release upload "$TAG" "out/$name" "out/$name.sig" --clobber
 
   checksums:
     needs: build
@@ -102,8 +120,18 @@ jobs:
     steps:
       - run: |
           gh release download "$TAG" --dir files
-          rm -f files/SHA256SUMS.txt
+          rm -f files/SHA256SUMS.txt files/latest.json
           for kind in x64-setup.exe universal.dmg AppImage deb rpm; do ls files/*"$kind"; done
+          # What the app reads to find and check an update.
+          part() {
+            f=$(basename "$(ls files/*"$2")"); s=$(cat "files/$f.sig"); test -n "$s"
+            jq -n --arg k "$1" --arg u "https://github.com/$GH_REPO/releases/download/$TAG/$f" --arg s "$s" '{($k): {url: $u, signature: $s}}'
+          }
+          { part windows-x86_64 x64-setup.exe; part linux-x86_64 .AppImage; part darwin-aarch64 .app.tar.gz; part darwin-x86_64 .app.tar.gz; } |
+            jq -s --arg v "${TAG#v}" --arg d "$(date -u +%FT%TZ)" '{version: $v, pub_date: $d, platforms: add}' > latest.json
+          cat latest.json
+          gh release upload "$TAG" latest.json --clobber
+          rm files/*.sig
           (cd files && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
           gh release upload "$TAG" SHA256SUMS.txt --clobber
 

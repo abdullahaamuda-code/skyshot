@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0] - 2026-12-27
+
+- Background noise no longer sets SkyShot off. It tells voices from fans and typing on your computer, and acts only when you start with its name: "SkyShot, open my email". You can turn that off in Settings.
+- Voices in the room no longer pause a task, and a stray "yes" can't approve anything.
+- An **Update** button appears when a new version is out. It downloads, checks, installs and reopens SkyShot.
+- A new Windows installer in SkyShot's own style. It updates an older version in place and keeps your settings.
+- Shaky connections cost less time. A stalled one is retried after 2.5 seconds instead of failing after 8.
+- On NVIDIA, SkyShot suggests the model that did best in our tests, and that model starts answering sooner.
+- SkyShot remembers what it read on one page while it works on another, so it can copy details from a document into a form.
+- Date fields in the browser are filled in properly, whichever order your country uses.
+- Long lines of text are read in full instead of being cut short.
+
+### Good to know
+- To get this version, download it once by hand. After that, the Update button does it.
+- Voice was tested with recorded speech over fan and typing noise. Music, and a real microphone in a busy room, still need more testing.
+
 ## [1.1.3] - 2026-12-26
 
 - Much faster when a service refuses screenshots, as NVIDIA does for some models at times. SkyShot goes on without the picture at once, and leaves pictures out for a while.

@@ -66,6 +66,9 @@ impl Gate {
     pub fn set_speaking(&self, on: bool) {
         self.speaking.store(on, SeqCst);
     }
+    pub fn speaking(&self) -> bool {
+        self.speaking.load(SeqCst)
+    }
     pub fn redirect(&self) {
         self.epoch.fetch_add(1, SeqCst);
     }

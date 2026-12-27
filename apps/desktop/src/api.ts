@@ -11,6 +11,7 @@ export interface Config {
   vision: boolean;
   ask_first: boolean;
   voice_replies: boolean;
+  by_name: boolean;
   stt_provider: string;
   stt_model: string;
   theme: "system" | "dark" | "light";
@@ -28,9 +29,12 @@ export interface Preset {
 export interface Snapshot {
   config: Config;
   presets: Preset[];
+  /** The model to suggest, by provider. */
+  tested: Record<string, string>;
   connected: Record<string, boolean>;
   hotkey: string;
   key_store: string;
+  version: string;
   running: boolean;
   voice: boolean;
   /** Id of the service that turns speech into text. Empty when none is set up. */
@@ -38,7 +42,7 @@ export interface Snapshot {
 }
 
 export type RunState = "thinking" | "acting" | "paused" | "yielded" | "hearing" | "approval";
-export type VoicePhase = "off" | "listening" | "hearing" | "transcribing";
+export type VoicePhase = "off" | "waiting" | "listening" | "hearing" | "transcribing";
 export type Outcome = "done" | "failed" | "stopped" | "question";
 
 export type EngineEvent =
@@ -53,6 +57,15 @@ export type EngineEvent =
   | { type: "level"; v: number }
   | { type: "heard"; text: string }
   | { type: "error"; message: string };
+
+/** `version` is the newer one, once found. `percent` is null unless it is being fetched. */
+export interface Fresh {
+  version: string;
+  percent: number | null;
+  error: string;
+  check: () => Promise<void>;
+  install: () => Promise<void>;
+}
 
 export const api = {
   snapshot: () => invoke<Snapshot>("snapshot"),
@@ -70,6 +83,9 @@ export const api = {
   fit: (width: number, height: number) => invoke<boolean>("fit", { width, height }),
   hide: () => invoke<void>("hide"),
   keyPage: (provider: string) => invoke<void>("key_page", { provider }),
+  updateCheck: () => invoke<string | null>("update_check"),
+  updateInstall: () => invoke<void>("update_install"),
+  onUpdate: (f: (percent: number) => void) => listen<number>("update", (e) => f(e.payload)),
   onEngine: (f: (e: EngineEvent) => void) => listen<EngineEvent>("engine", (e) => f(e.payload)),
   onView: (f: (v: string) => void) => listen<string>("view", (e) => f(e.payload)),
 };

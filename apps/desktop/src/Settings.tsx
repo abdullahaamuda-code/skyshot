@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, Config, Preset, Snapshot } from "./api";
+import { api, Config, Fresh, Preset, Snapshot } from "./api";
 import { Icon } from "./icons";
 
 function Toggle({ on, set, label, hint }: { on: boolean; set: (v: boolean) => void; label: string; hint: string }) {
@@ -43,7 +43,7 @@ function Provider({ p, snap, save, refresh }: { p: Preset; snap: Snapshot; save:
       const next = { ...config, bases: { ...config.bases, [p.id]: base } };
       if (needsBase) await save(next);
       const list = await api.connect(p.id, key);
-      const model = config.models[p.id] || (list.length === 1 ? list[0] : "");
+      const model = config.models[p.id] || (list.length === 1 ? list[0] : list.find((m) => m === snap.tested[p.id]) ?? "");
       await save({ ...next, provider: p.id, models: { ...config.models, ...(model ? { [p.id]: model } : {}) } });
       await refresh();
       setKey("");
@@ -135,7 +135,35 @@ function VoiceKey({ options, refresh }: { options: Preset[]; refresh: () => Prom
   );
 }
 
-export function Settings({ snap, save, refresh, toVoice }: { toVoice: boolean; snap: Snapshot; save: (c: Config) => Promise<void>; refresh: () => Promise<void> }) {
+function About({ version, fresh }: { version: string; fresh: Fresh }) {
+  const [note, setNote] = useState("");
+  const look = async () => {
+    setNote("Checking");
+    // A quick answer would flash by and look like nothing happened.
+    const wait = new Promise((r) => setTimeout(r, 500));
+    try {
+      await fresh.check();
+      await wait;
+      setNote("You have the newest version");
+    } catch (e) {
+      setNote(String(e));
+    }
+  };
+  return (
+    <div className="card">
+      <div className="row">
+        <span className="row-text">
+          <span>SkyShot {version}</span>
+          <small role="status">{fresh.error || (fresh.version ? `Version ${fresh.version} is out. It installs and opens by itself` : note || "Looks for a new version every few hours")}</small>
+        </span>
+        {fresh.version ? <button className="btn primary" disabled={fresh.percent !== null} onClick={fresh.install}>{fresh.percent !== null ? `${fresh.percent}%` : "Update"}</button>
+          : <button className="btn" disabled={note === "Checking"} onClick={look}>Check now</button>}
+      </div>
+    </div>
+  );
+}
+
+export function Settings({ snap, save, refresh, toVoice, fresh }: { toVoice: boolean; fresh: Fresh; snap: Snapshot; save: (c: Config) => Promise<void>; refresh: () => Promise<void> }) {
   const c = snap.config;
   const set = (patch: Partial<Config>) => save({ ...c, ...patch }).then(refresh);
   const [stt, setStt] = useState(c.stt_model);
@@ -211,6 +239,7 @@ export function Settings({ snap, save, refresh, toVoice }: { toVoice: boolean; s
               <input aria-label="Speech model" value={stt} placeholder={snap.presets.find((p) => p.id === c.stt_provider)?.stt || "model name"} onChange={(e) => setStt(e.target.value)} onBlur={() => stt !== c.stt_model && set({ stt_model: stt.trim() })} spellCheck={false} />
             </div>
           )}
+          <Toggle on={c.by_name} set={(by_name) => set({ by_name })} label="Only listen for “SkyShot”" hint="Say “SkyShot, open my email”. Other voices in the room are ignored. Turn this off only somewhere quiet" />
           <Toggle on={c.voice_replies} set={(voice_replies) => set({ voice_replies })} label="Speak results" hint="One short sentence at the end. Start talking to cut it off" />
         </div>
       </section>
@@ -223,6 +252,11 @@ export function Settings({ snap, save, refresh, toVoice }: { toVoice: boolean; s
             <Choice value={c.theme} set={(theme) => set({ theme })} options={[["system", "System"], ["dark", "Dark"], ["light", "Light"]]} />
           </div>
         </div>
+      </section>
+
+      <section>
+        <h2>Updates</h2>
+        <About version={snap.version} fresh={fresh} />
       </section>
     </div>
   );

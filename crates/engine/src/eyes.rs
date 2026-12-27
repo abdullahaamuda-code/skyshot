@@ -262,7 +262,8 @@ impl<N> Found<N> {
         if self.want.as_ref().is_some_and(|w| !w.fits(&el)) {
             return;
         }
-        el.name = clip(&el.name, 80);
+        // A label is short. Text is there to be read, so it gets more room.
+        el.name = clip(&el.name, if el.kind == "Text" { 300 } else { 80 });
         el.value = if el.password { "(hidden)".into() } else { clip(&el.value, 100) };
         if el.kind == "Text" && (el.name.chars().count() < 2 || self.texts >= MAX_TEXT) {
             return;

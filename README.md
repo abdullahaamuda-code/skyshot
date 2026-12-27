@@ -80,6 +80,8 @@ Only download SkyShot from this repository. Every file is built from this code b
 
 </details>
 
+SkyShot looks for new versions by itself. When there is one, press **Update** and it downloads, installs and reopens. If you installed the .deb or .rpm, the button opens the download page instead.
+
 When SkyShot opens:
 
 1. Choose **Connect a model**, paste a key from your AI provider, and pick a model.
@@ -104,14 +106,16 @@ Point at the bar to type a change, talk or pause. Drag it anywhere you like. The
 | --- | --- |
 | Open or hide SkyShot | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> |
 | Stop right now | <kbd>Esc</kbd> twice, or say "stop" |
-| Change its mind | Say or type the correction: "no, Saturday morning" |
+| Change its mind | Say or type the correction: "SkyShot, no, Saturday morning" |
 | Pause | Say "wait", then "continue" |
 | Take over for a moment | Use your mouse. It resumes about a second after you let go |
-| Answer an approval | Click, or say "yes" or "no" |
+| Answer an approval | Click, or say "SkyShot, yes" or "SkyShot, no" |
 
 Simple commands such as "open Notepad", "go to youtube" or "undo that" don't use a model at all.
 
-**Voice.** Click the microphone and talk. Detecting speech happens on your computer. Turning it into text uses an NVIDIA, Groq, OpenAI, Gemini or Mistral key, or your own local server. It can be a different key from the one your model uses: add it under **Voice** in Settings and your model stays the same.
+**Voice.** Click the microphone and talk. After that, start with its name: "SkyShot, open my email". Other people talking in the room are ignored. Somewhere quiet, you can turn off **Only listen for "SkyShot"** in Settings and just talk.
+
+A small neural network on your computer tells voices from noise, and only voices are sent on, including those of people nearby, to find out whether they said "SkyShot". Turning it into text uses an NVIDIA, Groq, OpenAI, Gemini or Mistral key, or your own local server. It can be a different key from the one your model uses: add it under **Voice** in Settings and your model stays the same.
 
 ## Models
 
@@ -120,6 +124,8 @@ Simple commands such as "open Notepad", "go to youtube" or "undo that" don't use
 | In the cloud, with your key | Anthropic, OpenAI, Google Gemini, NVIDIA, Groq, OpenRouter, Cerebras, xAI, Mistral, DeepSeek |
 | On your computer | Ollama, LM Studio |
 | Anywhere else | Any server that speaks the OpenAI format |
+
+On NVIDIA, SkyShot suggests **Inkling 2 Mini**, the quickest one that got every task right in [our test](crates/engine/examples/models.rs). You can run it on any provider's models.
 
 Pick a fast model that can see images. Most of the time a task takes is the model's time, so this matters more than any other setting. For text-only models, turn off **Send screenshots to the model** and SkyShot works from the list of controls instead.
 
@@ -184,6 +190,7 @@ The interface is React; everything else is one Rust process, with no background 
 | [`crates/engine`](crates/engine/src) | Screen reading, input, model providers, voice, safety, the agent loop |
 | [`crates/engine/src/sys`](crates/engine/src/sys) | The parts that differ between Windows, macOS and Linux |
 | [`apps/desktop/src`](apps/desktop/src) | The interface |
+| [`apps/installer`](apps/installer/src) | The Windows installer |
 | [`apps/desktop/src-tauri`](apps/desktop/src-tauri/src/main.rs) | Window, tray and hotkey |
 
 ## Status
